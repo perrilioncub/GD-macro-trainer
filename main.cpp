@@ -6,6 +6,7 @@
 #include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/utils/file.hpp>
+#include <Geode/utils/async.hpp>
 #include <gdr/gdr.hpp>
 
 #include <algorithm>
@@ -227,7 +228,7 @@ static std::vector<MarkerSeg> pairInputs(
 
     for (auto const& in : inputs) {
         if (in.button < 1 || in.button > 3) continue;
-        if (in.hold) {
+        if (in.down) {
             open[in.button] = static_cast<std::int64_t>(in.frame);
         } else if (open[in.button] >= 0) {
             auto p = static_cast<std::uint64_t>(open[in.button]);
@@ -476,9 +477,12 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
         if (m_fields->snapped) mgr.timing().reset();
     }
 
-    void processCommands(float dt) {
-        PlayLayer::processCommands(dt);
-        if (m_fields->snapped) MacroManager::get().advanceFrame();
+    void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        PlayLayer::processCommands(dt, isHalfTick, isLastTick);
+        // Advance frame only on full-tick calls so we stay in sync with GDR2's
+        // 240Hz frame numbering (half-ticks are physics substeps).
+        if (m_fields->snapped && !isHalfTick)
+            MacroManager::get().advanceFrame();
     }
 
     void postUpdate(float dt) {
@@ -536,13 +540,13 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
 // ============================================================================
 static gdr::Input<> const* nearestInput(
     std::vector<gdr::Input<>> const& list,
-    std::uint64_t frame, int button, bool wantHold)
+    std::uint64_t frame, int button, bool wantDown)
 {
     gdr::Input<> const* best = nullptr;
     std::int64_t bestDist = std::numeric_limits<std::int64_t>::max();
     for (auto const& in : list) {
         if (in.button != button) continue;
-        if (in.hold != wantHold) continue;
+        if (in.down != wantDown) continue;
         std::int64_t d = std::llabs(static_cast<std::int64_t>(in.frame) -
                                     static_cast<std::int64_t>(frame));
         if (d < bestDist) { bestDist = d; best = &in; }
@@ -639,17 +643,22 @@ class $modify(GDR2PauseLayer, PauseLayer) {
         filter.files = { "*.gdr2" };
         opts.filters = { filter };
 
-        file::pick(file::PickMode::OpenFile, opts)
-            .listen([](Result<std::filesystem::path>* pathResult) {
-                if (!pathResult || pathResult->isErr()) return;
-                auto path = pathResult->unwrap();
-                auto r = MacroManager::get().loadFromFile(path);
+        // Geode v5 API: async::spawn instead of .listen. The callback receives
+        // Result<optional<path>> by value; optional is empty if the user cancelled.
+        async::spawn(
+            file::pick(file::PickMode::OpenFile, opts),
+            [](Result<std::optional<std::filesystem::path>> result) {
+                if (result.isErr()) return;
+                auto opt = result.unwrap();
+                if (!opt.has_value()) return; // user cancelled
+                auto r = MacroManager::get().loadFromFile(opt.value());
                 if (r.isErr()) {
                     Notification::create(
                         fmt::format("Load failed: {}", r.unwrapErr()),
                         NotificationIcon::Error, 3.f)->show();
                 }
-            });
+            }
+        );
     }
 };
 
