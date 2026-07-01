@@ -1,0 +1,50 @@
+{
+    "geode": "5.3.0",
+    "gd": {
+        "win": "2.2081"
+    },
+    "id": "liam.gdr2-trainer",
+    "name": "GDR2 Trainer",
+    "version": "v1.0.0",
+    "developer": "Liam",
+    "description": "Turns a .gdr2 replay into an on-screen click trainer. Progress disabled while active.",
+    "tags": ["gameplay", "practice"],
+    "settings": {
+        "lookahead": {
+            "type": "float",
+            "default": 1.5,
+            "min": 0.3,
+            "max": 3.0,
+            "name": "Lookahead (seconds)"
+        },
+        "in-window-ms": {
+            "type": "int",
+            "default": 50,
+            "min": 5,
+            "max": 200,
+            "name": "In-window (ms)"
+        },
+        "show-stats": {
+            "type": "bool",
+            "default": true,
+            "name": "Show stats HUD"
+        },
+        "show-p2": {
+            "type": "bool",
+            "default": true,
+            "name": "Show Player 2 markers"
+        },
+        "marker-height": {
+            "type": "float",
+            "default": 200.0,
+            "min": 40.0,
+            "max": 500.0,
+            "name": "Marker height (units)"
+        },
+        "show-feedback": {
+            "type": "bool",
+            "default": true,
+            "name": "Show timing feedback"
+        }
+    }
+}
