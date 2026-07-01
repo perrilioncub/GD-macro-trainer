@@ -382,6 +382,7 @@ public:
     std::uint64_t frame() const { return m_frame; }
     void resetFrame() { m_frame = 0; }
     void advanceFrame() { ++m_frame; }
+    void setCurrentFrame(std::uint64_t f) { m_frame = f; }
 
 private:
     std::optional<TrainerReplay> m_replay;
@@ -612,6 +613,10 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
         float lastPX = 0.f, xVel = 0.f;
         std::uint64_t lastFrame = 0;
         int hudTick = 0;
+        // dt-accumulated level time (in seconds since level start). Used to
+        // derive the GDR2 frame counter — the processCommands hook can miss
+        // in some GD builds so we don't rely on it.
+        float accumTime = 0.f;
     };
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
@@ -655,6 +660,7 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
         m_fields->lastFrame = 0;
         m_fields->xVel = 0.f;
         m_fields->lastPX = this->m_player1 ? this->m_player1->getPositionX() : 0.f;
+        m_fields->accumTime = 0.f;
         if (m_fields->snapped) mgr.timing().reset();
     }
 
@@ -671,7 +677,14 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
         if (!m_fields->snapped) return;
         auto& mgr = MacroManager::get();
         double fr = mgr.framerate();
-        auto cur = mgr.frame();
+
+        // Advance our own frame counter from accumulated dt. This is the
+        // reliable path — the processCommands hook may or may not fire on
+        // every physics tick depending on GD version, so we don't depend
+        // on it for timing.
+        m_fields->accumTime += dt;
+        auto cur = static_cast<std::uint64_t>(m_fields->accumTime * fr);
+        mgr.setCurrentFrame(cur);
 
         if (this->m_player1) {
             float px = this->m_player1->getPositionX();
@@ -685,8 +698,7 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
             m_fields->lastPX = px;
             m_fields->lastFrame = cur;
         }
-        // Fallback to GD 1x scroll speed if the frame-based estimate is bogus
-        // (e.g. our physics-frame counter isn't advancing).
+        // Fallback to GD 1x scroll speed if we can't get a valid one yet.
         if (m_fields->xVel < 50.f) m_fields->xVel = 311.58f;
 
         if (m_fields->preview)
@@ -699,12 +711,11 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
             m_fields->hudTick = 0;
             m_fields->hud->refresh(t);
 
-            // Log diagnostic every ~5 HUD refreshes (~0.5s)
             static int diagTick = 0;
             if (++diagTick >= 5) {
                 diagTick = 0;
-                log::info("diag: frame={} xVel={:.1f} p1inputs={} playerX={:.1f}",
-                    cur, m_fields->xVel,
+                log::info("diag: frame={} xVel={:.1f} accum={:.2f}s p1inputs={} playerX={:.1f}",
+                    cur, m_fields->xVel, m_fields->accumTime,
                     (int)mgr.p1().size(),
                     this->m_player1 ? this->m_player1->getPositionX() : 0.f);
             }
