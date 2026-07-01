@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -144,58 +145,215 @@ public:
 
         log::info("Read {} bytes from {}", bytes.size(), path.filename().string());
 
-        if (bytes.size() < 3 || bytes[0] != 'G' || bytes[1] != 'D' || bytes[2] != 'R')
+        if (bytes.size() < 4 || bytes[0] != 'G' || bytes[1] != 'D' || bytes[2] != 'R')
             return Err("Not a valid GDR2 file");
 
         TrainerReplay replay;
         auto r = replay.importData(bytes);
-        // libGDR result API: adapt this block if your version differs
-        if (r.isErr()) return Err("GDR2 parse failed: {}", r.unwrapErr());
+        bool libgdrOk = !r.isErr();
 
-        // --- DIAGNOSTIC LOGGING -----------------------------------------
-        log::info("--- GDR2 diagnostic ---");
-        log::info("  raw inputs vector size: {}", replay.inputs.size());
-        log::info("  duration: {:.2f}s", replay.duration);
-        log::info("  framerate: {:.1f}Hz", replay.framerate);
-        log::info("  gameVersion: {}", replay.gameVersion);
-        log::info("  author: '{}'", replay.author);
-        log::info("  description: '{}'", replay.description);
-        log::info("  botInfo: name='{}' version={}",
-            replay.botInfo.name, replay.botInfo.version);
-        log::info("  ldm={} platformer={} seed={} coins={}",
-            replay.ldm, replay.platformer, replay.seed, replay.coins);
-        log::info("  deaths list size: {}", replay.deaths.size());
-        if (!replay.inputs.empty()) {
-            int n = std::min<size_t>(5, replay.inputs.size());
-            for (int i = 0; i < n; ++i) {
-                auto const& in = replay.inputs[i];
-                log::info("  input[{}]: frame={} button={} p2={} down={}",
-                    i, in.frame, (int)in.button, in.player2, in.down);
-            }
-        }
-        log::info("--- end diagnostic ---");
-        // -----------------------------------------------------------------
-
+        // Try libGDR first
         m_p1.clear(); m_p2.clear();
-        for (auto const& in : replay.inputs) {
-            if (in.player2) m_p2.push_back(in);
-            else            m_p1.push_back(in);
+        double detectedFramerate = 240.0;
+
+        if (libgdrOk && !replay.inputs.empty()) {
+            log::info("libGDR parse succeeded: {} inputs", replay.inputs.size());
+            for (auto const& in : replay.inputs) {
+                if (in.player2) m_p2.push_back(in);
+                else            m_p1.push_back(in);
+            }
+            detectedFramerate = replay.framerate;
+        } else {
+            // libGDR returned nothing usable — run manual parser
+            log::warn("libGDR returned 0 inputs; running manual parser fallback");
+            auto manual = parseManually(bytes);
+            if (manual.isErr()) {
+                return Err("Manual parse failed: {}", manual.unwrapErr());
+            }
+            auto parsed = manual.unwrap();
+            for (auto const& in : parsed.inputs) {
+                if (in.player2) m_p2.push_back(in);
+                else            m_p1.push_back(in);
+            }
+            detectedFramerate = parsed.framerate;
+            log::info("Manual parse: {} inputs, framerate {:.1f}Hz, level '{}'",
+                parsed.inputs.size(), parsed.framerate, parsed.levelName);
         }
+
         auto byFrame = [](auto const& a, auto const& b) { return a.frame < b.frame; };
         std::sort(m_p1.begin(), m_p1.end(), byFrame);
         std::sort(m_p2.begin(), m_p2.end(), byFrame);
 
-        m_replay = std::move(replay);
+        // Store framerate in replay so rest of the code can access it
+        if (!replay.inputs.empty()) {
+            m_replay = std::move(replay);
+        } else {
+            // Build a synthetic replay with framerate set
+            TrainerReplay synth;
+            synth.framerate = detectedFramerate;
+            m_replay = std::move(synth);
+        }
         m_name = path.filename().string();
         m_timing.reset();
 
-        log::info("Loaded GDR2 '{}': {} P1 + {} P2 inputs @ {:.1f}Hz",
+        log::info("Loaded '{}': {} P1 + {} P2 inputs @ {:.1f}Hz",
             m_name, m_p1.size(), m_p2.size(), m_replay->framerate);
 
         Notification::create(fmt::format("Loaded {} ({} inputs)",
             m_name, m_p1.size() + m_p2.size()),
             NotificationIcon::Success, 2.0f)->show();
         return Ok();
+    }
+
+    // ---------- Manual GDR2 parser ------------------------------------------
+    struct ParsedReplay {
+        double framerate = 240.0;
+        std::string author;
+        std::string botName;
+        std::string levelName;
+        std::vector<gdr::Input<>> inputs;
+    };
+
+    struct ByteCursor {
+        std::uint8_t const* data;
+        std::size_t size;
+        std::size_t pos = 0;
+        bool ok = true;
+
+        bool has(std::size_t n) const { return pos + n <= size; }
+        std::uint8_t readByte() {
+            if (!has(1)) { ok = false; return 0; }
+            return data[pos++];
+        }
+        std::uint64_t readVarint() {
+            std::uint64_t r = 0;
+            int shift = 0;
+            while (has(1) && shift < 64) {
+                std::uint8_t b = data[pos++];
+                r |= std::uint64_t(b & 0x7f) << shift;
+                if ((b & 0x80) == 0) return r;
+                shift += 7;
+            }
+            ok = false;
+            return r;
+        }
+        std::string readVarstring() {
+            auto len = readVarint();
+            std::string s;
+            s.reserve(len);
+            for (std::uint64_t i = 0; i < len; ++i) {
+                if (!has(1)) { ok = false; break; }
+                s.push_back(static_cast<char>(data[pos++]));
+            }
+            return s;
+        }
+        // Read big-endian float / double (observed in Eclipse's format)
+        float readFloatBE() {
+            if (!has(4)) { ok = false; return 0.f; }
+            std::uint32_t v = (std::uint32_t(data[pos]) << 24)
+                            | (std::uint32_t(data[pos+1]) << 16)
+                            | (std::uint32_t(data[pos+2]) << 8)
+                            |  std::uint32_t(data[pos+3]);
+            pos += 4;
+            float f; std::memcpy(&f, &v, 4);
+            return f;
+        }
+        double readDoubleBE() {
+            if (!has(8)) { ok = false; return 0.0; }
+            std::uint64_t v = 0;
+            for (int i = 0; i < 8; ++i) v = (v << 8) | data[pos + i];
+            pos += 8;
+            double d; std::memcpy(&d, &v, 8);
+            return d;
+        }
+        void skip(std::size_t n) {
+            if (has(n)) pos += n;
+            else ok = false;
+        }
+    };
+
+    static Result<ParsedReplay> parseManually(std::vector<std::uint8_t> const& bytes) {
+        ParsedReplay out;
+        ByteCursor c{ bytes.data(), bytes.size(), 0, true };
+
+        // Magic "GDR" + version byte
+        c.skip(3);
+        std::uint8_t version = c.readByte();
+        std::uint8_t sub = c.readByte();  // observed 0x00
+        log::info("manual: version={} sub={}", (int)version, (int)sub);
+
+        // author, description
+        out.author = c.readVarstring();
+        std::string description = c.readVarstring();
+        log::info("manual: author='{}' desc='{}'", out.author, description);
+
+        // duration (float BE), gameVersion (varint), framerate (double BE)
+        float duration = c.readFloatBE();
+        std::uint64_t gameVersion = c.readVarint();
+        double framerate = c.readDoubleBE();
+        if (framerate < 30.0 || framerate > 1000.0) framerate = 240.0;
+        out.framerate = framerate;
+        log::info("manual: duration={:.2f}s gv={} fr={:.1f}Hz",
+            duration, gameVersion, framerate);
+
+        // seed (varint), coins (varint), ldm (bool), platformer (bool)
+        c.readVarint();  // seed
+        c.readVarint();  // coins
+        c.skip(1);       // ldm
+        c.skip(1);       // platformer
+
+        // botInfo: name varstring + version varint
+        out.botName = c.readVarstring();
+        std::uint64_t botVersion = c.readVarint();
+        log::info("manual: botName='{}' botVer={}", out.botName, botVersion);
+
+        // levelInfo: guessed layout — one varint field then level name varstring
+        // then two more varints (possibly attempts/completions)
+        std::uint64_t levelPrefix = c.readVarint();
+        out.levelName = c.readVarstring();
+        std::uint64_t lvl1 = c.readVarint();
+        std::uint64_t lvl2 = c.readVarint();
+        log::info("manual: levelPrefix={} name='{}' lvl1={} lvl2={}",
+            levelPrefix, out.levelName, lvl1, lvl2);
+
+        // Input count (varint)
+        std::uint64_t inputCount = c.readVarint();
+        log::info("manual: inputCount={}", inputCount);
+
+        if (!c.ok) return Err("Header parse failed at pos {}", c.pos);
+        if (inputCount == 0 || inputCount > 500000)
+            return Err("Implausible input count: {}", inputCount);
+
+        // Parse packed inputs. Best-guess bit layout:
+        //   bit 0     : down (press=1, release=0)
+        //   bit 1     : player2
+        //   bits 2-3  : button-1 (0=jump, 1=left, 2=right)
+        //   bits 4+   : frame delta from previous input
+        std::uint64_t currentFrame = 0;
+        out.inputs.reserve(inputCount);
+        for (std::uint64_t i = 0; i < inputCount; ++i) {
+            if (!c.ok) break;
+            std::uint64_t packed = c.readVarint();
+            std::uint64_t delta = packed >> 4;
+            std::uint8_t state = static_cast<std::uint8_t>(packed & 0xF);
+            currentFrame += delta;
+
+            gdr::Input<> in;
+            in.frame = currentFrame;
+            in.down = (state & 0x1) != 0;
+            in.player2 = (state & 0x2) != 0;
+            std::uint8_t btn = static_cast<std::uint8_t>((state >> 2) & 0x3);
+            in.button = btn == 0 ? 1 : (btn + 1);  // 0->1 jump, 1->2 left, 2->3 right
+
+            out.inputs.push_back(in);
+
+            if (i < 8) {
+                log::info("manual: input[{}] packed={} delta={} frame={} btn={} p2={} down={}",
+                    i, packed, delta, currentFrame, (int)in.button, in.player2, in.down);
+            }
+        }
+
+        return Ok(out);
     }
 
     void unload() {
