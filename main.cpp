@@ -705,7 +705,7 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
                 diagTick = 0;
                 log::info("diag: frame={} xVel={:.1f} p1inputs={} playerX={:.1f}",
                     cur, m_fields->xVel,
-                    (int)mgr.p1Inputs().size(),
+                    (int)mgr.p1().size(),
                     this->m_player1 ? this->m_player1->getPositionX() : 0.f);
             }
         }
