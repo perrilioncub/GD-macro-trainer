@@ -142,6 +142,8 @@ public:
             std::istreambuf_iterator<char>());
         file.close();
 
+        log::info("Read {} bytes from {}", bytes.size(), path.filename().string());
+
         if (bytes.size() < 3 || bytes[0] != 'G' || bytes[1] != 'D' || bytes[2] != 'R')
             return Err("Not a valid GDR2 file");
 
@@ -149,6 +151,30 @@ public:
         auto r = replay.importData(bytes);
         // libGDR result API: adapt this block if your version differs
         if (r.isErr()) return Err("GDR2 parse failed: {}", r.unwrapErr());
+
+        // --- DIAGNOSTIC LOGGING -----------------------------------------
+        log::info("--- GDR2 diagnostic ---");
+        log::info("  raw inputs vector size: {}", replay.inputs.size());
+        log::info("  duration: {:.2f}s", replay.duration);
+        log::info("  framerate: {:.1f}Hz", replay.framerate);
+        log::info("  gameVersion: {}", replay.gameVersion);
+        log::info("  author: '{}'", replay.author);
+        log::info("  description: '{}'", replay.description);
+        log::info("  botInfo: name='{}' version={}",
+            replay.botInfo.name, replay.botInfo.version);
+        log::info("  ldm={} platformer={} seed={} coins={}",
+            replay.ldm, replay.platformer, replay.seed, replay.coins);
+        log::info("  deaths list size: {}", replay.deaths.size());
+        if (!replay.inputs.empty()) {
+            int n = std::min<size_t>(5, replay.inputs.size());
+            for (int i = 0; i < n; ++i) {
+                auto const& in = replay.inputs[i];
+                log::info("  input[{}]: frame={} button={} p2={} down={}",
+                    i, in.frame, (int)in.button, in.player2, in.down);
+            }
+        }
+        log::info("--- end diagnostic ---");
+        // -----------------------------------------------------------------
 
         m_p1.clear(); m_p2.clear();
         for (auto const& in : replay.inputs) {
@@ -166,7 +192,8 @@ public:
         log::info("Loaded GDR2 '{}': {} P1 + {} P2 inputs @ {:.1f}Hz",
             m_name, m_p1.size(), m_p2.size(), m_replay->framerate);
 
-        Notification::create(fmt::format("Loaded {}", m_name),
+        Notification::create(fmt::format("Loaded {} ({} inputs)",
+            m_name, m_p1.size() + m_p2.size()),
             NotificationIcon::Success, 2.0f)->show();
         return Ok();
     }
