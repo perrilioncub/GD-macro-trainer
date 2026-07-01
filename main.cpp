@@ -403,33 +403,29 @@ struct MarkerSeg {
     int button;
 };
 
+// Every input becomes its own marker segment. This side-steps state-bit
+// decoding uncertainty — we show the user WHEN inputs happen even if we
+// can't reliably tell press from release. Holds render as adjacent thin
+// markers that visually cluster.
 static std::vector<MarkerSeg> pairInputs(
     std::vector<gdr::Input<>> const& inputs,
-    std::uint64_t currentFrame, std::uint64_t lookaheadFrames)
+    std::uint64_t currentFrame,
+    std::uint64_t lookaheadFrames)
 {
     std::vector<MarkerSeg> out;
     std::uint64_t const windowEnd = currentFrame + lookaheadFrames;
-    std::array<std::int64_t, 4> open = { -1, -1, -1, -1 };
 
     for (auto const& in : inputs) {
-        if (in.button < 1 || in.button > 3) continue;
-        if (in.down) {
-            open[in.button] = static_cast<std::int64_t>(in.frame);
-        } else if (open[in.button] >= 0) {
-            auto p = static_cast<std::uint64_t>(open[in.button]);
-            auto r = in.frame;
-            open[in.button] = -1;
-            if (r >= currentFrame && p <= windowEnd)
-                out.push_back({ p, r, in.button });
-        }
+        // Include if the input's frame is inside the lookahead window
+        // (currentFrame ± a small lookback for feedback tail).
+        std::uint64_t lookbackFrames = 60; // ~0.25s at 240Hz
+        std::uint64_t lookbackStart = currentFrame > lookbackFrames
+            ? currentFrame - lookbackFrames : 0;
+        if (in.frame < lookbackStart) continue;
         if (in.frame > windowEnd) break;
-    }
-    for (int b = 1; b <= 3; ++b) {
-        if (open[b] >= 0) {
-            auto p = static_cast<std::uint64_t>(open[b]);
-            if (p >= currentFrame && p <= windowEnd)
-                out.push_back({ p, p, b });
-        }
+
+        int btn = in.button >= 1 && in.button <= 3 ? in.button : 1;
+        out.push_back({ in.frame, in.frame, btn });
     }
     return out;
 }
@@ -681,12 +677,17 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
             float px = this->m_player1->getPositionX();
             if (cur > m_fields->lastFrame) {
                 double dts = static_cast<double>(cur - m_fields->lastFrame) / fr;
-                if (dts > 0.0)
-                    m_fields->xVel = static_cast<float>((px - m_fields->lastPX) / dts);
+                if (dts > 0.0) {
+                    float v = static_cast<float>((px - m_fields->lastPX) / dts);
+                    if (v > 50.f && v < 5000.f) m_fields->xVel = v;
+                }
             }
             m_fields->lastPX = px;
             m_fields->lastFrame = cur;
         }
+        // Fallback to GD 1x scroll speed if the frame-based estimate is bogus
+        // (e.g. our physics-frame counter isn't advancing).
+        if (m_fields->xVel < 50.f) m_fields->xVel = 311.58f;
 
         if (m_fields->preview)
             m_fields->preview->redraw(this, cur, m_fields->xVel, fr);
@@ -697,6 +698,16 @@ struct GDR2PlayLayerHook : geode::Modify<GDR2PlayLayerHook, PlayLayer> {
         if (m_fields->hud && ++m_fields->hudTick >= 24) {
             m_fields->hudTick = 0;
             m_fields->hud->refresh(t);
+
+            // Log diagnostic every ~5 HUD refreshes (~0.5s)
+            static int diagTick = 0;
+            if (++diagTick >= 5) {
+                diagTick = 0;
+                log::info("diag: frame={} xVel={:.1f} p1inputs={} playerX={:.1f}",
+                    cur, m_fields->xVel,
+                    (int)mgr.p1Inputs().size(),
+                    this->m_player1 ? this->m_player1->getPositionX() : 0.f);
+            }
         }
     }
 
